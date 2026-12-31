@@ -106,11 +106,11 @@ class Controller(udi_interface.Node):
             # The system rejects the whole node if any name or text is empty (None)
             for d in self.drivers:
                 d['name'] = d.get('name') or 'Status'
-                d['text'] = d.get('text') or ''
+                d['text'] = d.get('text') or ('No cookie yet' if d['driver'] == 'FORTUNE' else '')
             self.poly.addNode(self, conn_status='ST')
         last = self.state.get('last')
         if last:
-            self._show(last[0], last[1])
+            self._show(*last)
         self.setDriver('SEND_RESULT', (1 if last else 0) if ok else 3)
         self.ready = True
 
@@ -166,7 +166,9 @@ class Controller(udi_interface.Node):
         if not self._check_settings():
             self.setDriver('SEND_RESULT', 3)
             return
-        self._send_cookie()
+        # Off the command thread: it must stay free to read the reply _show waits for
+        import threading
+        threading.Thread(target=self._send_cookie, daemon=True).start()
 
     def _state_path(self):
         import os
@@ -238,7 +240,7 @@ class Controller(udi_interface.Node):
         return True
 
     def _pick(self):
-        # A random fortune, with no repeats until every one has been used
+        # A built-in fortune (the backup), with no repeats until every one has been used
         import random
         from fortunes import ALL
         used = self.state.get('used', [])
@@ -248,13 +250,58 @@ class Controller(udi_interface.Node):
             fresh = [n for n in range(1, len(ALL) + 1) if n != (self.state.get('last') or [0])[0]]
         number = random.choice(fresh)
         self.state['used'] = used + [number]
-        return number, sorted(random.sample(range(1, 50), 6))
+        return number, self._lucky()
 
     @staticmethod
-    def _message(number, lucky):
+    def _lucky():
+        import random
+        return sorted(random.sample(range(1, 50), 6))
+
+    def _pick_word(self):
+        # A Chinese word from the built-in list, no repeats until all have been used
+        import random
+        from fortunes import WORDS
+        used = self.state.get('used_words', [])
+        fresh = [n for n in range(1, len(WORDS) + 1) if n not in set(used)]
+        if not fresh:
+            used = []
+            fresh = list(range(1, len(WORDS) + 1))
+        word = random.choice(fresh)
+        self.state['used_words'] = used + [word]
+        return word
+
+    def _fetch_online(self):
+        # (fortune, lucky numbers) from ViewBits, or None so the backup is used
+        import html
+        import requests
+        recent = self.state.get('recent', [])
+        for _ in range(2):
+            try:
+                r = requests.get('https://api.viewbits.com/v1/fortunecookie?mode=random', timeout=10)
+                if r.status_code != 200:
+                    raise ValueError('HTTP %d' % r.status_code)
+                data = r.json()
+                text = ' '.join(html.unescape(data['text']).split())
+                if not 0 < len(text) <= 300:
+                    raise ValueError('unusable text')
+            except Exception as err:
+                LOGGER.warning('ViewBits not available (%s), using a built-in fortune', type(err).__name__)
+                return None
+            if text not in recent:
+                break
+        self.state['recent'] = (recent + [text])[-30:]
+        try:
+            lucky = [int(n) for n in str(data.get('numbers')).split(',')]
+        except ValueError:
+            lucky = []
+        if len(lucky) != 6 or not all(0 < n < 100 for n in lucky):
+            lucky = self._lucky()
+        return text, lucky
+
+    @staticmethod
+    def _message(fortune, word, lucky):
         from fortunes import ALL
-        word, fortune = ALL[number - 1]
-        hanzi, pinyin, meaning = word
+        hanzi, pinyin, meaning = ALL[(word - 1) * 5][0]
         return '%s\n\n%s (%s) - %s\nLucky numbers: %s' % (fortune, hanzi, pinyin, meaning, ', '.join(str(n) for n in lucky))
 
     def _deliver(self, title, body):
@@ -271,20 +318,47 @@ class Controller(udi_interface.Node):
         if r.status_code != 200:
             raise ValueError('Pushover refused the message (HTTP %d)' % r.status_code)
 
-    def _show(self, number, lucky):
-        from fortunes import word_number
-        self.setDriver('FORTUNE', number)
-        self.setDriver('CN_WORD', word_number(number))
+    def _show(self, number, lucky, word=None, text=''):
+        # The screen shows a number's label, so save the words as the label first.
+        # Ten numbers are used in turn so a new fortune never reuses the last one.
+        from fortunes import ALL, word_number
+        if not text and 0 < number <= len(ALL):
+            text = ALL[number - 1][1]
+        labels = self.state.get('labels', {})
+        slot = self.state.get('slot', 0)
+        if text and labels.get(str(slot)) != text:
+            slot = slot % 10 + 1
+            labels[str(slot)] = text
+            self.state['labels'], self.state['slot'] = labels, slot
+            self._save_state()
+        names = dict(labels)
+        names['0'] = 'No cookie yet'
+        try:
+            self.poly.updateJsonProfile({'editors': [{'id': 'ED_FORT', 'ranges': [{'uom': '25', 'subset': '0-10', 'names': names}]}]}, {'waitResponse': True})
+        except Exception as err:
+            # A screen problem must never stop the fortune from being sent
+            LOGGER.warning('Updating the screen label failed: %s', type(err).__name__)
+        self.setDriver('FORTUNE', slot, uom=25, text=text or 'No cookie yet', force=True)
+        self.setDriver('CN_WORD', word or word_number(number))
         self.setDriver('LUCKY', lucky[0])
 
     def _send_cookie(self):
+        from fortunes import ALL, word_number
         with self.lock:
-            number, lucky = self._pick()
-            self.state['last'] = [number, lucky]
+            online = self._fetch_online()
+            if online:
+                number = 201
+                fortune, lucky = online
+                word = self._pick_word()
+            else:
+                number, lucky = self._pick()
+                fortune = ALL[number - 1][1]
+                word = word_number(number)
+            self.state['last'] = [number, lucky, word, fortune]
             self._save_state()
-            self._show(number, lucky)
+            self._show(number, lucky, word, fortune)
             try:
-                self._deliver('Your fortune cookie', self._message(number, lucky))
+                self._deliver('Your fortune cookie', self._message(fortune, word, lucky))
             except Exception as err:
                 # The exception type only: request errors can carry private details
                 LOGGER.error('Sending the fortune failed: %s', type(err).__name__)
